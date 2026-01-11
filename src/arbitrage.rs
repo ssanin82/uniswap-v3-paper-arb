@@ -8,8 +8,7 @@ pub struct ArbitrageOpportunity {
 }
 
 pub fn find_arbitrage(
-    prices: &HashMap<String, f64>,
-    min_spread: f64,
+    prices: &HashMap<String, f64>, min_spread: f64,
 ) -> Option<ArbitrageOpportunity> {
     if prices.len() < 2 {
         return None;
@@ -22,6 +21,10 @@ pub fn find_arbitrage(
     let (sell_pool, sell_price) = entries.last().unwrap();
 
     let spread = (*sell_price - *buy_price) / *buy_price;
+    println!(
+        "Checking arbitrage '{}'@{} vs price '{}'@{}",
+        buy_pool, buy_price, sell_pool, sell_price
+    );
 
     if spread >= min_spread {
         Some(ArbitrageOpportunity {
