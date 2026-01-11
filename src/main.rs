@@ -1,127 +1,130 @@
-use std::{collections::HashMap, sync::Arc};
-use std::env;
-
+use std::{collections::HashMap, env, sync::Arc};
 use ethers::{
-    providers::{Provider, Ws, Middleware, StreamExt},
+    providers::{Provider, StreamExt, Ws, Middleware},
     types::{Address, Filter, H256, U256},
     utils::keccak256,
-    contract::{EthEvent, EthLogDecode},
-    abi::RawLog,
 };
 use tokio::sync::Mutex;
 
 mod arbitrage;
+mod constants;
 mod logger;
 mod pools;
 mod pricing;
-mod constants;
 
 use arbitrage::find_arbitrage;
+use constants::*;
 use logger::log_arbitrage;
 use pools::POOLS;
 use pricing::price_from_sqrt_x96;
-use constants::{ARB_THRESHOLD, USDC_DECIMALS, ETH_DECIMALS};
 
-/// Struct representing a Swap event
-#[derive(Debug, EthEvent)]
-#[ethevent(name = "Swap", abi = "Swap(address indexed sender,address indexed recipient,int256 amount0,int256 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick)")]
-pub struct SwapEvent {
-    #[ethevent(indexed)]
-    pub sender: Address,
-    #[ethevent(indexed)]
-    pub recipient: Address,
-    pub amount0: ethers::types::I256,
-    pub amount1: ethers::types::I256,
-    pub sqrt_price_x96: U256,
-    pub liquidity: U256,
-    pub tick: i32,
+/// Estimate gas fee in USD using the provider's current gas price
+async fn estimate_gas_fee_usd(provider: &Provider<Ws>, eth_price_usd: f64) -> f64 {
+    if !GAS_ADJUST {
+        return 0.0;
+    }
+    let gas_price = provider.get_gas_price().await.unwrap(); // wei
+    let gas_price_eth = gas_price.as_u128() as f64 / 1e18; // ETH
+    GAS_LIMIT * gas_price_eth * eth_price_usd
+}
+
+/// Helper to decode 32-byte int from log data
+fn decode_u256(data: &[u8]) -> U256 {
+    U256::from_big_endian(data)
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("📡 Starting Uniswap v3 paper arbitrage bot...");
+    println!("📡 Starting Uniswap V3 paper arbitrage bot...");
 
-    // Load Alchemy API key from environment
-    let alchemy_key =
-        env::var("ALCHEMY_API_KEY")
-            .expect("ALCHEMY_API_KEY environment variable not set");
+    let alchemy_key = env::var("ALCHEMY_API_KEY")?;
     let url = format!("wss://eth-mainnet.g.alchemy.com/v2/{}", alchemy_key);
 
-    // Connect to Ethereum via WebSocket
+    // Connect WebSocket
     let ws = Ws::connect(url).await?;
-    let provider = Arc::new(Provider::new(ws));
+    let provider = Arc::new(Provider::new(ws)); // Provider<Ws> exposes subscribe_logs
 
-    // Shared prices map
+    // Shared state
     let prices = Arc::new(Mutex::new(HashMap::new()));
+    let pool_fees: HashMap<String, f64> =
+        POOLS.iter().map(|p| (p.name.to_string(), p.fee)).collect();
+    let capital = Arc::new(Mutex::new(INITIAL_CAPITAL));
 
-    // Precompute the Swap event signature hash (topic0)
+    // Swap event topic
     let swap_signature = "Swap(address,address,int256,int256,uint160,uint128,int24)";
     let swap_topic0: H256 = keccak256(swap_signature).into();
 
     for pool in POOLS {
         let pool_address: Address = pool.address.parse()?;
-        let provider = provider.clone();
         let prices = prices.clone();
+        let capital_clone = capital.clone();
         let pool_name = pool.name.to_string();
+        let provider_clone = provider.clone();
+        let pool_fees_clone = pool_fees.clone(); // ✅ Clone pool_fees for this async task
 
-        // Filter by contract address and Swap event topic0
-        let filter = Filter::new()
-            .address(pool_address)
-            .topic0(swap_topic0);
+        let filter = Filter::new().address(pool_address).topic0(swap_topic0);
 
         tokio::spawn(async move {
-            println!("Spawned listener for pool '{}'", pool_name);
+            println!("🚀 Monitoring pool '{}'", pool_name);
 
-            let mut logs_stream = (&*provider)
+            // ✅ Correct: call subscribe_logs on Provider<Ws>
+            let mut logs_stream = (&*provider_clone)
                 .subscribe_logs(&filter)
                 .await
                 .expect("Failed to subscribe logs");
 
             while let Some(log) = logs_stream.next().await {
-                let raw_log = RawLog {
-                    topics: log.topics.clone(),
-                    data: log.data.0.to_vec(), // convert Bytes -> Vec<u8>
-                };
+                // log is ethers::types::Log
+                if log.data.0.len() >= 32 * 3 {
+                    // Decode Swap event fields from data
+                    let amount0_bytes = &log.data.0[0..32];
+                    let amount1_bytes = &log.data.0[32..64];
+                    let sqrt_price_bytes = &log.data.0[64..96];
+                    let liquidity_bytes = &log.data.0[96..128];
+                    let tick_bytes = &log.data.0[128..160];
 
-                // Fully qualified decode_log to avoid ambiguity
-                match <SwapEvent as EthLogDecode>::decode_log(&raw_log) {
-                    Ok(swap) => {
-                        // Compute price from sqrtPriceX96
-                        let price = price_from_sqrt_x96(
-                            swap.sqrt_price_x96, USDC_DECIMALS, ETH_DECIMALS
-                        );
+                    let amount0 = decode_u256(amount0_bytes);
+                    let amount1 = decode_u256(amount1_bytes);
+                    let sqrt_price = decode_u256(sqrt_price_bytes);
+                    let liquidity = decode_u256(liquidity_bytes);
+                    let tick = i32::from_be_bytes(tick_bytes[28..32].try_into().unwrap());
 
-                        println!(
-                            "Pool '{}': sender={}, recipient={}, amount0={}, amount1={}, sqrtPriceX96={}, liquidity={}, tick={}, price={}",
-                            pool_name,
-                            swap.sender,
-                            swap.recipient,
-                            swap.amount0,
-                            swap.amount1,
-                            swap.sqrt_price_x96,
-                            swap.liquidity,
-                            swap.tick,
-                            price
-                        );
+                    let price = price_from_sqrt_x96(sqrt_price, USDC_DECIMALS, ETH_DECIMALS);
 
-                        // Update prices map
-                        let mut prices_lock = prices.lock().await;
-                        prices_lock.insert(pool_name.clone(), price);
+                    println!(
+                        "--- Swap Event --- | pool: {} | amount0: {} | amount1: {} | sqrtPriceX96: {} | liquidity: {} | tick: {} | price: {}",
+                        pool_name, amount0, amount1, sqrt_price, liquidity, tick, price
+                    );
 
-                        // Check arbitrage
-                        if let Some(arb) = find_arbitrage(&prices_lock, ARB_THRESHOLD) {
-                            log_arbitrage(&arb);
-                        }
+
+                    let mut prices_lock = prices.lock().await;
+                    prices_lock.insert(pool_name.clone(), price);
+
+                    let mut capital_lock = capital_clone.lock().await;
+                    if *capital_lock < MIN_CAPITAL {
+                        println!("⚠️ Capital below ${}, stopping bot!", MIN_CAPITAL);
+                        std::process::exit(0);
                     }
-                    Err(err) => eprintln!(
-                        "Failed to decode Swap event: {:?}", err
-                ),
+
+                    let gas_fee_usd = estimate_gas_fee_usd(&provider_clone, price).await;
+                    println!("Current gas fee estimate: {} USD", gas_fee_usd);
+
+                    if let Some(arb) = find_arbitrage(
+                        &prices_lock,
+                        &pool_fees_clone,
+                        *capital_lock,
+                        CAPITAL_FRACTION,
+                        gas_fee_usd,
+                        ARB_THRESHOLD,
+                    ) {
+                        *capital_lock -= arb.trade_amount - arb.net_profit;
+                        log_arbitrage(&arb, *capital_lock, gas_fee_usd);
+                    }
                 }
             }
         });
     }
 
-    // Keep the process alive indefinitely
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
