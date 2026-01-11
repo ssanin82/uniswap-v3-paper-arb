@@ -8,3 +8,4 @@ pub const USDC_DECIMALS: i32 = 6;
 pub const ETH_DECIMALS: i32 = 18;
 
 pub const GAS_ADJUST: bool = false;
+pub const POOL_FEE_ADJUST: bool = false;

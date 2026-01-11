@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use crate::constants::POOL_FEE_ADJUST;
 
 pub struct ArbitrageOpportunity {
     pub buy_from: String,
@@ -29,12 +30,16 @@ pub fn find_arbitrage(
     let (buy_pool, buy_price) = entries.first().unwrap();
     let (sell_pool, sell_price) = entries.last().unwrap();
 
-    let buy_fee = pool_fees.get(*buy_pool).unwrap_or(&0.0);
-    let sell_fee = pool_fees.get(*sell_pool).unwrap_or(&0.0);
+    let mut buy_price_adj = 0 as f64;
+    let mut sell_price_adj = 0 as f64;
+    if POOL_FEE_ADJUST {
+        let buy_fee = pool_fees.get(*buy_pool).unwrap_or(&0.0);
+        let sell_fee = pool_fees.get(*sell_pool).unwrap_or(&0.0);
 
-    // Dereference &&f64
-    let buy_price_adj = *buy_price * (1.0 + buy_fee);
-    let sell_price_adj = *sell_price * (1.0 - sell_fee);
+        // Dereference &&f64
+        buy_price_adj = *buy_price * (1.0 + buy_fee);
+        sell_price_adj = *sell_price * (1.0 - sell_fee);
+    }
 
     let gross_spread = (sell_price_adj - buy_price_adj) / buy_price_adj;
 
