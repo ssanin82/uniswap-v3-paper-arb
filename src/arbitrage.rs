@@ -22,8 +22,8 @@ pub fn find_arbitrage(
 
     let spread = (*sell_price - *buy_price) / *buy_price;
     println!(
-        "Checking arbitrage '{}'@{} vs price '{}'@{}",
-        buy_pool, buy_price, sell_pool, sell_price
+        "Checking arbitrage '{}'@{} vs price '{}'@{} => spread: {}, min spread: {}",
+        buy_pool, buy_price, sell_pool, sell_price, spread, min_spread
     );
 
     if spread >= min_spread {

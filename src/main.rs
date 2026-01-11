@@ -113,7 +113,9 @@ async fn main() -> anyhow::Result<()> {
                             log_arbitrage(&arb);
                         }
                     }
-                    Err(err) => eprintln!("Failed to decode Swap event: {:?}", err),
+                    Err(err) => eprintln!(
+                        "Failed to decode Swap event: {:?}", err
+                ),
                 }
             }
         });
